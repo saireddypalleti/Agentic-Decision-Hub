@@ -14,7 +14,8 @@ from app.db import (
 )
 from app.models import Action
 from app.schemas import PropensityDriver, PropensityMode
-from app.services.subagents import get_genai_client
+from app.services.cost_tracker import RunCostTracker
+from app.services.subagents import get_genai_client, should_use_thinking_budget_zero
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
@@ -73,14 +74,12 @@ BayesianDeltaCaller = Callable[
 ]
 
 
-def _should_use_thinking_budget_zero(model_name: str) -> bool:
-    return model_name.strip().lower().startswith("gemini-2.5")
-
-
 async def _call_gemini_structured(
     system_prompt: str,
     user_prompt: str,
     response_schema: type[BaseModel],
+    cost_tracker: RunCostTracker | None = None,
+    stage_label: str = "Propensity",
 ) -> Any:
     client = get_genai_client()
     config_kwargs: dict[str, Any] = {
@@ -89,7 +88,7 @@ async def _call_gemini_structured(
         "response_mime_type": "application/json",
         "response_schema": response_schema,
     }
-    if _should_use_thinking_budget_zero(settings.SUBAGENT_MODEL):
+    if should_use_thinking_budget_zero(settings.SUBAGENT_MODEL):
         config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
 
     last_exc: Exception | None = None
@@ -100,6 +99,10 @@ async def _call_gemini_structured(
                 contents=user_prompt,
                 config=types.GenerateContentConfig(**config_kwargs),
             )
+            if cost_tracker is not None:
+                cost_tracker.record_usage(
+                    stage_label, settings.SUBAGENT_MODEL, response.usage_metadata
+                )
             if response.parsed is not None and isinstance(response.parsed, response_schema):
                 return response.parsed
             return response_schema.model_validate_json(response.text or "{}")
@@ -138,6 +141,7 @@ async def _default_llm_rubric_caller(
     hydrated_customer: dict[str, Any],
     criteria: list[dict[str, Any]],
     domain_glossary: str,
+    cost_tracker: RunCostTracker | None = None,
 ) -> dict[str, RubricActionLLMOutput]:
     glossary_section = (
         f"Workspace Glossary: {domain_glossary}\n" if domain_glossary.strip() else ""
@@ -164,6 +168,8 @@ async def _default_llm_rubric_caller(
         system_prompt=RUBRIC_SYSTEM_PROMPT,
         user_prompt=user_prompt,
         response_schema=RubricBatchLLMResponse,
+        cost_tracker=cost_tracker,
+        stage_label="Propensity (LLM Rubric)",
     )
     return {item.action_id: item for item in parsed.results}
 
@@ -176,6 +182,7 @@ async def _evaluate_llm_rubric(
     llm_rubric_caller: LLMRubricCaller | None = None,
     fallback_triggered: bool = False,
     fallback_reason: str | None = None,
+    cost_tracker: RunCostTracker | None = None,
 ) -> dict[str, PropensityEvaluationResult]:
     raw_criteria = config.get("criteria")
     criteria: list[dict[str, Any]] = (
@@ -183,8 +190,18 @@ async def _evaluate_llm_rubric(
         if isinstance(raw_criteria, list) and len(raw_criteria) > 0
         else DEFAULT_LLM_RUBRIC_CONFIG["criteria"]
     )
-    caller = llm_rubric_caller or _default_llm_rubric_caller
-    llm_map = await caller(actions, hydrated_customer, criteria, domain_glossary)
+    if llm_rubric_caller is not None:
+        llm_map = await llm_rubric_caller(
+            actions, hydrated_customer, criteria, domain_glossary
+        )
+    else:
+        llm_map = await _default_llm_rubric_caller(
+            actions,
+            hydrated_customer,
+            criteria,
+            domain_glossary,
+            cost_tracker=cost_tracker,
+        )
 
     results: dict[str, PropensityEvaluationResult] = {}
     for action in actions:
@@ -275,6 +292,7 @@ async def _default_bayesian_delta_caller(
     priors_by_action: dict[str, float],
     max_delta: float,
     domain_glossary: str,
+    cost_tracker: RunCostTracker | None = None,
 ) -> dict[str, BayesianDeltaActionLLMOutput]:
     glossary_section = (
         f"Workspace Glossary: {domain_glossary}\n" if domain_glossary.strip() else ""
@@ -301,6 +319,8 @@ async def _default_bayesian_delta_caller(
         system_prompt=BAYESIAN_DELTA_SYSTEM_PROMPT,
         user_prompt=user_prompt,
         response_schema=BayesianDeltaBatchLLMResponse,
+        cost_tracker=cost_tracker,
+        stage_label="Propensity (Bayesian + AI)",
     )
     return {item.action_id: item for item in parsed.results}
 
@@ -311,6 +331,9 @@ async def _evaluate_telemetry_bayesian_llm(
     config: dict[str, Any],
     domain_glossary: str,
     bayesian_delta_caller: BayesianDeltaCaller | None = None,
+    fallback_triggered: bool = False,
+    fallback_reason: str | None = None,
+    cost_tracker: RunCostTracker | None = None,
 ) -> dict[str, PropensityEvaluationResult]:
     alpha = float(config.get("alpha", DEFAULT_BAYESIAN_CONFIG["alpha"]))
     beta = float(config.get("beta", DEFAULT_BAYESIAN_CONFIG["beta"]))
@@ -335,10 +358,19 @@ async def _evaluate_telemetry_bayesian_llm(
             beta=beta,
         )
 
-    caller = bayesian_delta_caller or _default_bayesian_delta_caller
-    delta_map = await caller(
-        actions, hydrated_customer, priors_by_action, max_delta, domain_glossary
-    )
+    if bayesian_delta_caller is not None:
+        delta_map = await bayesian_delta_caller(
+            actions, hydrated_customer, priors_by_action, max_delta, domain_glossary
+        )
+    else:
+        delta_map = await _default_bayesian_delta_caller(
+            actions,
+            hydrated_customer,
+            priors_by_action,
+            max_delta,
+            domain_glossary,
+            cost_tracker=cost_tracker,
+        )
 
     results: dict[str, PropensityEvaluationResult] = {}
     for action in actions:
@@ -349,28 +381,40 @@ async def _evaluate_telemetry_bayesian_llm(
         clamped_delta = round(_clamp(raw_delta, -max_delta, max_delta), 4)
         final_p = round(_clamp(prior + clamped_delta, 0.01, 0.99), 4)
 
-        drivers = [
-            PropensityDriver(
-                label="Bayesian 30d Telemetry Prior",
-                score_contribution=prior,
-                max_weight=1.0,
-                detail=f"Beta({alpha:.1f}, {beta:.1f}) with {clicks} clicks / {impr} impressions -> {prior:.4f}",
-            ),
-            PropensityDriver(
-                label="AI Qualitative Adjustment",
-                score_contribution=clamped_delta,
-                max_weight=max_delta,
-                detail=(
-                    llm_out.detail
-                    if llm_out and llm_out.detail
-                    else "Bounded qualitative profile fit adjustment."
+        drivers: list[PropensityDriver] = []
+        if fallback_triggered and fallback_reason:
+            drivers.append(
+                PropensityDriver(
+                    label="Webhook Fallback",
+                    score_contribution=0.0,
+                    max_weight=None,
+                    detail=fallback_reason,
+                )
+            )
+        drivers.extend(
+            [
+                PropensityDriver(
+                    label="Bayesian 30d Telemetry Prior",
+                    score_contribution=prior,
+                    max_weight=1.0,
+                    detail=f"Beta({alpha:.1f}, {beta:.1f}) with {clicks} clicks / {impr} impressions -> {prior:.4f}",
                 ),
-            ),
-        ]
+                PropensityDriver(
+                    label="AI Qualitative Adjustment",
+                    score_contribution=clamped_delta,
+                    max_weight=max_delta,
+                    detail=(
+                        llm_out.detail
+                        if llm_out and llm_out.detail
+                        else "Bounded qualitative profile fit adjustment."
+                    ),
+                ),
+            ]
+        )
         results[action.action_id] = PropensityEvaluationResult(
             action_id=action.action_id,
             propensity_mode_used="TELEMETRY_BAYESIAN_LLM",
-            fallback_triggered=False,
+            fallback_triggered=fallback_triggered,
             base_prior=prior,
             llm_delta=clamped_delta,
             final_propensity=final_p,
@@ -399,6 +443,8 @@ async def _evaluate_external_ml_webhook(
     domain_glossary: str,
     http_client: httpx.AsyncClient | None = None,
     llm_rubric_caller: LLMRubricCaller | None = None,
+    bayesian_delta_caller: BayesianDeltaCaller | None = None,
+    cost_tracker: RunCostTracker | None = None,
 ) -> dict[str, PropensityEvaluationResult]:
     webhook_url = str(
         config.get("webhook_url") or DEFAULT_WEBHOOK_CONFIG["webhook_url"]
@@ -498,6 +544,25 @@ async def _evaluate_external_ml_webhook(
             )
         return results
     except Exception as exc:
+        fallback_mode = str(
+            config.get("fallback_mode") or DEFAULT_WEBHOOK_CONFIG["fallback_mode"]
+        ).strip().upper()
+        if fallback_mode == "TELEMETRY_BAYESIAN_LLM":
+            fallback_reason = (
+                f"External ML webhook ({webhook_url}) failed ({type(exc).__name__}: {exc}); "
+                f"automatically fell back to TELEMETRY_BAYESIAN_LLM."
+            )
+            return await _evaluate_telemetry_bayesian_llm(
+                actions=actions,
+                hydrated_customer=hydrated_customer,
+                config=DEFAULT_BAYESIAN_CONFIG,
+                domain_glossary=domain_glossary,
+                bayesian_delta_caller=bayesian_delta_caller,
+                fallback_triggered=True,
+                fallback_reason=fallback_reason,
+                cost_tracker=cost_tracker,
+            )
+
         fallback_reason = (
             f"External ML webhook ({webhook_url}) failed ({type(exc).__name__}: {exc}); "
             f"automatically fell back to LLM_RUBRIC."
@@ -510,6 +575,7 @@ async def _evaluate_external_ml_webhook(
             llm_rubric_caller=llm_rubric_caller,
             fallback_triggered=True,
             fallback_reason=fallback_reason,
+            cost_tracker=cost_tracker,
         )
 
 
@@ -530,6 +596,7 @@ async def evaluate_propensity_batch(
     llm_rubric_caller: LLMRubricCaller | None = None,
     bayesian_delta_caller: BayesianDeltaCaller | None = None,
     http_client: httpx.AsyncClient | None = None,
+    cost_tracker: RunCostTracker | None = None,
 ) -> dict[str, PropensityEvaluationResult]:
     """Compute normalized propensity scores P in [0.00, 1.00] strictly on funnel survivors."""
     if not actions:
@@ -544,6 +611,7 @@ async def evaluate_propensity_batch(
             config=cfg,
             domain_glossary=domain_glossary,
             bayesian_delta_caller=bayesian_delta_caller,
+            cost_tracker=cost_tracker,
         )
 
     if propensity_mode == "EXTERNAL_ML_WEBHOOK":
@@ -557,6 +625,8 @@ async def evaluate_propensity_batch(
             domain_glossary=domain_glossary,
             http_client=http_client,
             llm_rubric_caller=llm_rubric_caller,
+            bayesian_delta_caller=bayesian_delta_caller,
+            cost_tracker=cost_tracker,
         )
 
     return await _evaluate_llm_rubric(
@@ -565,4 +635,5 @@ async def evaluate_propensity_batch(
         config=cfg,
         domain_glossary=domain_glossary,
         llm_rubric_caller=llm_rubric_caller,
+        cost_tracker=cost_tracker,
     )

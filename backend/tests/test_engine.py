@@ -19,7 +19,7 @@ from app.models import (
     TaxonomyIssue,
 )
 from app.schemas import AtomicClause, SubAgentLLMResponse
-from app.services.harness import run_decision_harness
+from app.services.harness import resolve_treatment_for_channel, run_decision_harness
 from app.services.propensity import (
     BayesianDeltaActionLLMOutput,
     RubricActionLLMOutput,
@@ -27,7 +27,12 @@ from app.services.propensity import (
     compute_bayesian_beta_prior,
     evaluate_propensity_batch,
 )
-from app.services.subagents import evaluate_action_gate, is_vacuous_rule
+from app.services.subagents import (
+    _apply_fail_closed_guard,
+    evaluate_action_gate,
+    is_vacuous_rule,
+    should_use_thinking_budget_zero,
+)
 from app.services.telemetry import (
     build_hydrated_customer_snapshot,
     compute_interaction_summary_30d,
@@ -919,3 +924,180 @@ def test_deterministic_top_k_ranking_and_zero_survivor_skips_propensity() -> Non
     assert ledger_zero.surviving_action_ids == []
     assert ledger_zero.winning_action_id is None
     assert ledger_zero.top_k_action_ids == []
+    assert ledger_zero.cost_summary is not None
+    assert ledger_zero.cost_summary.llm_calls == 0
+
+
+def test_run_cost_tracker_estimation() -> None:
+    from app.services.cost_tracker import RunCostTracker
+
+    tracker = RunCostTracker()
+    tracker.record_tokens("Orchestrator Harness", "gemini-2.5-flash", 2000, 300)
+    tracker.record_tokens("Gate: Eligibility", "gemini-2.5-flash-lite", 1500, 400)
+    tracker.record_tokens("Propensity (LLM Rubric)", "gemini-2.5-flash-lite", 1000, 250)
+
+    summary = tracker.to_summary()
+    assert summary.llm_calls == 3
+    assert summary.input_tokens == 4500
+    assert summary.output_tokens == 950
+    assert summary.total_tokens == 5450
+    assert summary.estimated_cost_usd > 0
+    assert len(summary.breakdown) == 3
+
+
+
+def test_channel_all_prefers_web_over_mobile_regardless_of_array_order(
+    mem_session: Session,
+) -> None:
+    """ACT_APP_AUTOPAY lists MOBILE before WEB in seed data; channel='ALL' MUST prefer WEB."""
+    from app.services.harness import get_action_treatments
+
+    autopay = mem_session.exec(
+        select(Action).where(
+            Action.template_id == "tpl_banking", Action.action_id == "ACT_APP_AUTOPAY"
+        )
+    ).first()
+    assert autopay is not None
+    treatments = get_action_treatments(autopay)
+    assert treatments[0].channel == "MOBILE"
+    resolved = resolve_treatment_for_channel(treatments, "ALL")
+    assert resolved is not None
+    assert resolved.channel == "WEB"
+
+
+def test_thinking_budget_helper_and_fail_closed_suppression_guard() -> None:
+    assert should_use_thinking_budget_zero("gemini-2.5-flash") is True
+    assert should_use_thinking_budget_zero("gemini-2.5-flash-lite") is True
+    assert should_use_thinking_budget_zero("gemini-3.5-flash-lite") is False
+    assert should_use_thinking_budget_zero("custom-model-2.5") is False
+
+    gate = PolicyGate(
+        template_id="tpl_banking",
+        gate_id="Suitability",
+        label="Suitability",
+        enabled=True,
+        order_index=2,
+    )
+    # Negative suppression rule containing "or" MUST still fail closed on UNKNOWN
+    suppression_rule = (
+        "Do not offer if customer is in financial distress, or if credit score is below 680."
+    )
+    v_supp = _apply_fail_closed_guard(
+        gate=gate,
+        rule_text=suppression_rule,
+        llm_result=SubAgentLLMResponse(
+            status="PASS",
+            atomic_clauses=[
+                AtomicClause(
+                    clause_text="credit_score < 680",
+                    result="UNKNOWN",
+                    cited_field="credit_score",
+                    cited_value="null",
+                )
+            ],
+            reason="credit_score is null",
+        ),
+    )
+    assert v_supp.status == "MISSING_DATA"
+
+    # Numeric "3 or more" phrase MUST still fail closed on UNKNOWN
+    v_num = _apply_fail_closed_guard(
+        gate=gate,
+        rule_text="Suppress if received 3 or more impressions in 30 days.",
+        llm_result=SubAgentLLMResponse(
+            status="PASS",
+            atomic_clauses=[
+                AtomicClause(
+                    clause_text="impressions_30d >= 3",
+                    result="UNKNOWN",
+                    cited_field="impressions_30d",
+                    cited_value="null",
+                )
+            ],
+            reason="missing impressions",
+        ),
+    )
+    assert v_num.status == "MISSING_DATA"
+
+    # Positive disjunctive OR with a TRUE branch remains PASS
+    v_pos_or = _apply_fail_closed_guard(
+        gate=gate,
+        rule_text="Customer must reside in Telangana or have credit_score >= 700.",
+        llm_result=SubAgentLLMResponse(
+            status="PASS",
+            atomic_clauses=[
+                AtomicClause(
+                    clause_text="state == Telangana",
+                    result="TRUE",
+                    cited_field="state",
+                    cited_value="Telangana",
+                ),
+                AtomicClause(
+                    clause_text="credit_score >= 700",
+                    result="UNKNOWN",
+                    cited_field="credit_score",
+                    cited_value="null",
+                ),
+            ],
+            reason="Satisfied via Telangana branch.",
+        ),
+    )
+    assert v_pos_or.status == "PASS"
+
+
+def test_webhook_respects_configured_bayesian_fallback_mode() -> None:
+    act = Action(
+        template_id="tpl_banking",
+        action_id="ACT_HOME_LOAN",
+        title="Prime Home Loan",
+        business_value=850.0,
+    )
+
+    async def timeout_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("Simulated ML timeout")
+
+    async def fixed_delta(
+        _actions: list[Action],
+        _hydrated: dict[str, Any],
+        _priors: dict[str, float],
+        _max_delta: float,
+        _glossary: str,
+    ) -> dict[str, BayesianDeltaActionLLMOutput]:
+        return {
+            "ACT_HOME_LOAN": BayesianDeltaActionLLMOutput(
+                action_id="ACT_HOME_LOAN",
+                delta=0.10,
+                detail="Strong profile fit",
+                rationale="Bayesian fallback rationale",
+            )
+        }
+
+    async def run_fb() -> Any:
+        transport = httpx.MockTransport(timeout_handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await evaluate_propensity_batch(
+                propensity_mode="EXTERNAL_ML_WEBHOOK",
+                propensity_config={
+                    "webhook_url": "http://unreachable.local/score",
+                    "timeout_ms": 500,
+                    "fallback_mode": "TELEMETRY_BAYESIAN_LLM",
+                },
+                template_id="tpl_banking",
+                customer_id="CUST_101",
+                requested_channel="WEB",
+                actions=[act],
+                hydrated_customer={
+                    "interaction_summary_30d": {
+                        "ACT_HOME_LOAN": {"impressions_30d": 0, "clicks_30d": 0}
+                    }
+                },
+                http_client=client,
+                bayesian_delta_caller=fixed_delta,
+            )
+
+    res = asyncio.run(run_fb())["ACT_HOME_LOAN"]
+    assert res.fallback_triggered is True
+    assert res.propensity_mode_used == "TELEMETRY_BAYESIAN_LLM"
+    assert res.base_prior == pytest.approx(0.20, abs=1e-4)
+    assert res.final_propensity == pytest.approx(0.30, abs=1e-4)
+    assert any(d.label == "Webhook Fallback" for d in res.drivers)

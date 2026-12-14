@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import {
   CheckCircle2,
   Circle,
@@ -9,6 +9,9 @@ import {
   Database,
   ArrowRight,
   Sparkles,
+  Coins,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import {
   DecisionLedger,
@@ -55,6 +58,8 @@ export function ExecutionTimeline({
   ledger,
   totalCandidates,
 }: ExecutionTimelineProps) {
+  const [showCostBreakdown, setShowCostBreakdown] = useState(false);
+
   // Compute progressive survival counts at each gate for Visual Funnel Drop-Off bars
   const survivalCounts: Record<string, number | null> = {};
   if (totalCandidates > 0) {
@@ -134,6 +139,14 @@ export function ExecutionTimeline({
   const rejectedCount = ledger ? ledger.rejected_action_ids.length : null;
   const checksExecuted = ledger ? ledger.checks_executed : null;
   const checksSkipped = ledger ? ledger.checks_skipped : null;
+  const costSummary = ledger?.cost_summary ?? null;
+
+  const formatUsd = (usd: number) => {
+    if (usd === 0) return "$0.0000";
+    if (usd < 0.0001) return `$${usd.toFixed(6)}`;
+    if (usd < 0.01) return `$${usd.toFixed(5)}`;
+    return `$${usd.toFixed(4)}`;
+  };
 
   return (
     <div className="space-y-4">
@@ -240,7 +253,7 @@ export function ExecutionTimeline({
       </section>
 
       {/* Summary KPI Strip */}
-      <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-xs">
           <span className="text-[11px] font-medium text-slate-500">
             Surviving Actions
@@ -302,7 +315,105 @@ export function ExecutionTimeline({
             </span>
           </div>
         </div>
+
+        <div
+          onClick={() => {
+            if (costSummary && costSummary.breakdown.length > 0) {
+              setShowCostBreakdown((prev) => !prev);
+            }
+          }}
+          className={`col-span-2 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-xs sm:col-span-1 ${
+            costSummary && costSummary.breakdown.length > 0
+              ? "cursor-pointer transition hover:border-indigo-300"
+              : ""
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
+              <Coins className="h-3.5 w-3.5 text-amber-500" />
+              Est. Cost / Run
+            </span>
+            {costSummary && costSummary.breakdown.length > 0 && (
+              <span className="text-slate-400">
+                {showCostBreakdown ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </span>
+            )}
+          </div>
+          <div className="mt-1 flex items-baseline gap-2">
+            <span className="text-2xl font-bold text-slate-900 tabular-nums">
+              {costSummary !== null
+                ? formatUsd(costSummary.estimated_cost_usd)
+                : "—"}
+            </span>
+          </div>
+          {costSummary && (
+            <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+              {costSummary.total_tokens.toLocaleString()} tok ·{" "}
+              {costSummary.llm_calls} LLM call
+              {costSummary.llm_calls === 1 ? "" : "s"}
+            </div>
+          )}
+        </div>
       </section>
+
+      {/* Expandable Per-Stage Cost Breakdown */}
+      {showCostBreakdown && costSummary && costSummary.breakdown.length > 0 && (
+        <section className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              <Coins className="h-3.5 w-3.5 text-amber-500" />
+              LLM Token &amp; Cost Breakdown (This Run)
+            </span>
+            <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+              In: {costSummary.input_tokens.toLocaleString()} · Out:{" "}
+              {costSummary.output_tokens.toLocaleString()} · Total:{" "}
+              <strong className="text-slate-900">
+                {formatUsd(costSummary.estimated_cost_usd)}
+              </strong>
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  <th className="py-1.5 pr-3">Stage</th>
+                  <th className="py-1.5 pr-3">Model</th>
+                  <th className="py-1.5 pr-3 text-right">Calls</th>
+                  <th className="py-1.5 pr-3 text-right">Input Tok</th>
+                  <th className="py-1.5 pr-3 text-right">Output Tok</th>
+                  <th className="py-1.5 text-right">Est. Cost</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+                {costSummary.breakdown.map((item) => (
+                  <tr key={`${item.stage}_${item.model}`}>
+                    <td className="py-1.5 pr-3 font-sans font-medium text-slate-800">
+                      {item.stage}
+                    </td>
+                    <td className="py-1.5 pr-3 text-slate-500">{item.model}</td>
+                    <td className="py-1.5 pr-3 text-right tabular-nums text-slate-700">
+                      {item.llm_calls}
+                    </td>
+                    <td className="py-1.5 pr-3 text-right tabular-nums text-slate-600">
+                      {item.input_tokens.toLocaleString()}
+                    </td>
+                    <td className="py-1.5 pr-3 text-right tabular-nums text-slate-600">
+                      {item.output_tokens.toLocaleString()}
+                    </td>
+                    <td className="py-1.5 text-right font-semibold tabular-nums text-slate-900">
+                      {formatUsd(item.estimated_cost_usd)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

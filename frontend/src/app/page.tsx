@@ -280,7 +280,7 @@ export default function WorkbenchPage() {
         selectedCustomerId,
         {
           action_id: actionId,
-          impressions: eventType === "IMPRESSION" ? 1 : 1,
+          impressions: eventType === "IMPRESSION" ? 1 : 0,
           clicks: eventType === "CLICK" ? 1 : 0,
           days_ago: 0,
         }

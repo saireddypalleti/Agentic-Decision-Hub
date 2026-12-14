@@ -189,6 +189,18 @@ export function TemplateWizardModal() {
             category: actionCategory.trim() || "General",
             is_active: true,
             rules: normalizedRules,
+            treatments: [
+              {
+                treatment_id: `TRT_${actionId
+                  .trim()
+                  .replace(/[^a-zA-Z0-9]+/g, "_")
+                  .toUpperCase()}_WEB`,
+                channel: "WEB",
+                headline: actionTitle.trim(),
+                cta_text: "Get Started",
+                enabled: true,
+              },
+            ],
           },
         ],
         customers: [

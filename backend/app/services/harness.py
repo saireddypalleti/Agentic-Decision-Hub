@@ -29,8 +29,10 @@ from app.schemas import (
     GateVerdict,
     PropensityMode,
     RequestedChannel,
+    RunCostSummary,
     TreatmentSchema,
 )
+from app.services.cost_tracker import RunCostTracker
 from app.services.propensity import (
     BayesianDeltaCaller,
     LLMRubricCaller,
@@ -42,6 +44,7 @@ from app.services.subagents import (
     evaluate_gate_batch,
     get_genai_client,
     get_rule_for_gate,
+    should_use_thinking_budget_zero,
 )
 from app.services.telemetry import build_hydrated_customer_snapshot
 
@@ -56,6 +59,15 @@ def get_action_treatments(action: Action) -> list[TreatmentSchema]:
         return []
 
 
+CHANNEL_PREFERENCE_ORDER: dict[str, int] = {
+    "WEB": 0,
+    "MOBILE": 1,
+    "EMAIL": 2,
+    "SMS": 3,
+    "AGENT": 4,
+}
+
+
 def resolve_treatment_for_channel(
     treatments: list[TreatmentSchema],
     requested_channel: str,
@@ -64,7 +76,10 @@ def resolve_treatment_for_channel(
     if not enabled:
         return None
     if requested_channel == "ALL":
-        return enabled[0]
+        return min(
+            enabled,
+            key=lambda t: CHANNEL_PREFERENCE_ORDER.get(t.channel, 99),
+        )
     for t in enabled:
         if t.channel == requested_channel:
             return t
@@ -161,6 +176,7 @@ def compile_decision_ledger(
     issues_by_id: dict[str, TaxonomyIssue] | None = None,
     groups_by_id: dict[str, TaxonomyGroup] | None = None,
     arbitration_by_action: dict[str, ArbitrationBreakdown] | None = None,
+    cost_summary: RunCostSummary | None = None,
 ) -> DecisionLedger:
     """Deterministically compile the authoritative DecisionLedger from dynamic gate verdicts & arbitration."""
     blocked_set = channel_blocked_ids or set()
@@ -276,6 +292,7 @@ def compile_decision_ledger(
         top_k_action_ids=top_k_action_ids,
         checks_executed=checks_executed,
         checks_skipped=checks_skipped,
+        cost_summary=cost_summary,
         audit_records=audit_records,
     )
 
@@ -310,6 +327,7 @@ async def run_decision_harness(
     decision_run_id = f"run_{uuid.uuid4().hex[:12]}"
     issues_map = issues_by_id or {}
     groups_map = groups_by_id or {}
+    cost_tracker = RunCostTracker()
 
     # 1. Deterministic Channel Treatment Availability pre-filter
     channel_blocked_ids: set[str] = set()
@@ -398,6 +416,7 @@ async def run_decision_harness(
             hydrated_customer=hydrated_snapshot,
             domain_glossary=domain_glossary,
             llm_caller=subagent_caller,
+            cost_tracker=cost_tracker,
         )
         verdicts_by_gate[gate.gate_id].update(gate_verdicts)
 
@@ -446,6 +465,16 @@ async def run_decision_harness(
                 )
             ]
 
+            harness_config_kwargs: dict[str, Any] = {
+                "system_instruction": system_prompt,
+                "tools": tools,
+                "temperature": 0.0,
+            }
+            if should_use_thinking_budget_zero(settings.HARNESS_MODEL):
+                harness_config_kwargs["thinking_config"] = types.ThinkingConfig(
+                    thinking_budget=0
+                )
+
             max_turns = max(8, len(ordered_gates) + 4)
             for _ in range(max_turns):
                 response = None
@@ -454,11 +483,12 @@ async def run_decision_harness(
                         response = await client.aio.models.generate_content(
                             model=settings.HARNESS_MODEL,
                             contents=contents,
-                            config=types.GenerateContentConfig(
-                                system_instruction=system_prompt,
-                                tools=tools,
-                                temperature=0.0,
-                            ),
+                            config=types.GenerateContentConfig(**harness_config_kwargs),
+                        )
+                        cost_tracker.record_usage(
+                            "Orchestrator Harness",
+                            settings.HARNESS_MODEL,
+                            response.usage_metadata,
                         )
                         break
                     except Exception as exc:
@@ -581,6 +611,7 @@ async def run_decision_harness(
                 llm_rubric_caller=llm_rubric_caller,
                 bayesian_delta_caller=bayesian_delta_caller,
                 http_client=propensity_http_client,
+                cost_tracker=cost_tracker,
             )
         )
 
@@ -692,6 +723,7 @@ async def run_decision_harness(
         issues_by_id=issues_map,
         groups_by_id=groups_map,
         arbitration_by_action=arbitration_by_action,
+        cost_summary=cost_tracker.to_summary(),
     )
 
     if session is not None:

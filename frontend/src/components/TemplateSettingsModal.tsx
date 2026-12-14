@@ -23,6 +23,37 @@ import {
 import { PropensityMode } from "@/lib/types";
 import { useWorkspace } from "@/lib/workspace-context";
 
+interface RubricCriterion {
+  key: string;
+  label: string;
+  max_weight: number;
+  description?: string;
+}
+
+const DEFAULT_RUBRIC_CRITERIA: RubricCriterion[] = [
+  {
+    key: "profile_fit",
+    label: "Profile Fit",
+    max_weight: 0.45,
+    description:
+      "How strongly the entity's demographics, tier, or financial attributes align with this action.",
+  },
+  {
+    key: "product_affinity",
+    label: "Product Affinity",
+    max_weight: 0.35,
+    description:
+      "Natural cross-sell/upsell synergy with currently held items or products.",
+  },
+  {
+    key: "engagement_momentum",
+    label: "Engagement Momentum",
+    max_weight: 0.2,
+    description:
+      "Positive 30-day interaction momentum or freshness for this action.",
+  },
+];
+
 interface TemplateSettingsModalProps {
   open: boolean;
   onClose: () => void;
@@ -69,6 +100,11 @@ export function TemplateSettingsModal({
     useState<PropensityMode>("LLM_RUBRIC");
   const [defaultTopK, setDefaultTopK] = useState<number>(3);
 
+  // LLM Rubric config
+  const [rubricCriteria, setRubricCriteria] = useState<RubricCriterion[]>(
+    DEFAULT_RUBRIC_CRITERIA
+  );
+
   // Bayesian config
   const [alpha, setAlpha] = useState<number>(1.0);
   const [beta, setBeta] = useState<number>(4.0);
@@ -80,6 +116,9 @@ export function TemplateSettingsModal({
   );
   const [timeoutMs, setTimeoutMs] = useState<number>(4000);
   const [authHeader, setAuthHeader] = useState<string>("");
+  const [fallbackMode, setFallbackMode] = useState<
+    "LLM_RUBRIC" | "TELEMETRY_BAYESIAN_LLM"
+  >("LLM_RUBRIC");
 
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [webhookTestMsg, setWebhookTestMsg] = useState<string | null>(null);
@@ -101,6 +140,22 @@ export function TemplateSettingsModal({
       setDefaultTopK(activeTemplate.default_top_k || 3);
 
       const cfg = activeTemplate.propensity_config || {};
+      const rawCriteria = Array.isArray(cfg.criteria)
+        ? (cfg.criteria as RubricCriterion[]).filter(
+            (c) => c && typeof c.key === "string"
+          )
+        : [];
+      setRubricCriteria(
+        rawCriteria.length > 0
+          ? rawCriteria.map((c) => ({
+              key: c.key,
+              label: c.label || c.key,
+              max_weight:
+                typeof c.max_weight === "number" ? c.max_weight : 0.33,
+              description: c.description || "",
+            }))
+          : DEFAULT_RUBRIC_CRITERIA
+      );
       setAlpha(typeof cfg.alpha === "number" ? cfg.alpha : 1.0);
       setBeta(typeof cfg.beta === "number" ? cfg.beta : 4.0);
       setMaxLlmDelta(
@@ -113,6 +168,11 @@ export function TemplateSettingsModal({
       );
       setTimeoutMs(typeof cfg.timeout_ms === "number" ? cfg.timeout_ms : 4000);
       setAuthHeader(typeof cfg.auth_header === "string" ? cfg.auth_header : "");
+      setFallbackMode(
+        cfg.fallback_mode === "TELEMETRY_BAYESIAN_LLM"
+          ? "TELEMETRY_BAYESIAN_LLM"
+          : "LLM_RUBRIC"
+      );
 
       setWebhookTestMsg(null);
       setConfirmingDelete(false);
@@ -123,6 +183,14 @@ export function TemplateSettingsModal({
   }, [open, activeTemplateId]);
 
   if (!open || !activeTemplate) return null;
+
+  const rubricWeightSum = rubricCriteria.reduce(
+    (acc, c) => acc + (Number.isFinite(c.max_weight) ? c.max_weight : 0),
+    0
+  );
+  const rubricSumValid = Math.abs(rubricWeightSum - 1.0) <= 0.005;
+  const bayesianColdStartPrior =
+    Math.max(0.01, alpha) / (Math.max(0.01, alpha) + Math.max(0.01, beta));
 
   const buildPropensityConfig = (): Record<string, unknown> => {
     if (propensityMode === "TELEMETRY_BAYESIAN_LLM") {
@@ -137,12 +205,17 @@ export function TemplateSettingsModal({
         webhook_url: webhookUrl.trim() || `${API_BASE}/api/mock-ml/score`,
         timeout_ms: timeoutMs,
         auth_header: authHeader.trim(),
-        fallback_mode: "LLM_RUBRIC",
+        fallback_mode: fallbackMode,
       };
     }
-    return activeTemplate.propensity_config?.criteria
-      ? { criteria: activeTemplate.propensity_config.criteria }
-      : {};
+    return {
+      criteria: rubricCriteria.map((c) => ({
+        key: c.key,
+        label: c.label.trim() || c.key,
+        max_weight: Number(c.max_weight.toFixed(2)),
+        description: c.description || "",
+      })),
+    };
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -322,49 +395,122 @@ export function TemplateSettingsModal({
               </div>
 
               {/* Mode-Specific Configuration */}
+              {propensityMode === "LLM_RUBRIC" && (
+                <div className="mt-3 space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      Rubric Dimension Weights
+                    </span>
+                    <span
+                      className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums ${
+                        rubricSumValid
+                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                          : "bg-amber-50 text-amber-800 ring-1 ring-amber-300"
+                      }`}
+                    >
+                      Sum: {rubricWeightSum.toFixed(2)} / 1.00
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {rubricCriteria.map((crit, idx) => (
+                      <div
+                        key={crit.key}
+                        className="grid grid-cols-12 items-center gap-2"
+                      >
+                        <input
+                          type="text"
+                          value={crit.label}
+                          onChange={(e) =>
+                            setRubricCriteria((prev) =>
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? { ...item, label: e.target.value }
+                                  : item
+                              )
+                            )
+                          }
+                          className="col-span-6 h-8 rounded-md border border-slate-300 bg-white px-2.5 text-xs text-slate-800"
+                        />
+                        <input
+                          type="range"
+                          min="0.05"
+                          max="0.80"
+                          step="0.05"
+                          value={crit.max_weight}
+                          onChange={(e) =>
+                            setRubricCriteria((prev) =>
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? {
+                                      ...item,
+                                      max_weight: parseFloat(e.target.value),
+                                    }
+                                  : item
+                              )
+                            )
+                          }
+                          className="col-span-4 accent-indigo-600"
+                        />
+                        <span className="col-span-2 text-right font-mono text-xs font-bold text-indigo-700 tabular-nums">
+                          {crit.max_weight.toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {propensityMode === "TELEMETRY_BAYESIAN_LLM" && (
-                <div className="mt-3 grid grid-cols-3 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
-                      Beta Alpha (α)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0.1"
-                      value={alpha}
-                      onChange={(e) => setAlpha(parseFloat(e.target.value) || 1.0)}
-                      className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
-                    />
+                <div className="mt-3 space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <div className="grid grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Beta Alpha (α)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0.1"
+                        value={alpha}
+                        onChange={(e) => setAlpha(parseFloat(e.target.value) || 1.0)}
+                        className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Beta Beta (β)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0.1"
+                        value={beta}
+                        onChange={(e) => setBeta(parseFloat(e.target.value) || 4.0)}
+                        className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Max AI Delta (±Δ)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0.0"
+                        max="0.5"
+                        value={maxLlmDelta}
+                        onChange={(e) =>
+                          setMaxLlmDelta(parseFloat(e.target.value) || 0.2)
+                        }
+                        className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
-                      Beta Beta (β)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0.1"
-                      value={beta}
-                      onChange={(e) => setBeta(parseFloat(e.target.value) || 4.0)}
-                      className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700">
-                      Max AI Delta (±Δ)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.05"
-                      min="0.0"
-                      max="0.5"
-                      value={maxLlmDelta}
-                      onChange={(e) =>
-                        setMaxLlmDelta(parseFloat(e.target.value) || 0.2)
-                      }
-                      className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
-                    />
+                  <div className="flex items-center justify-between rounded-lg border border-indigo-100 bg-white px-3 py-1.5 font-mono text-[11px] text-slate-600">
+                    <span>Cold-Start Baseline (0 clicks / 0 impr):</span>
+                    <strong className="text-indigo-700 tabular-nums">
+                      P_base = α / (α + β) = {bayesianColdStartPrior.toFixed(4)}
+                    </strong>
                   </div>
                 </div>
               )}
@@ -398,6 +544,41 @@ export function TemplateSettingsModal({
                         }
                         className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
                       />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                    <div className="sm:col-span-7">
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Authorization Header (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={authHeader}
+                        onChange={(e) => setAuthHeader(e.target.value)}
+                        placeholder="Bearer sk-..."
+                        className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                      />
+                    </div>
+                    <div className="sm:col-span-5">
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Fallback Strategy
+                      </label>
+                      <select
+                        value={fallbackMode}
+                        onChange={(e) =>
+                          setFallbackMode(
+                            e.target.value as
+                              | "LLM_RUBRIC"
+                              | "TELEMETRY_BAYESIAN_LLM"
+                          )
+                        }
+                        className="mt-1 h-8 w-full rounded-md border border-slate-300 bg-white px-2 text-xs"
+                      >
+                        <option value="LLM_RUBRIC">LLM Rubric</option>
+                        <option value="TELEMETRY_BAYESIAN_LLM">
+                          Telemetry Bayesian + AI
+                        </option>
+                      </select>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">

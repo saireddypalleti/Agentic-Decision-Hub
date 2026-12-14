@@ -133,6 +133,24 @@ export interface ActionAuditRecord {
   arbitration: ArbitrationBreakdown | null;
 }
 
+export interface StageCostItem {
+  stage: string;
+  model: string;
+  llm_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface RunCostSummary {
+  llm_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  breakdown: StageCostItem[];
+}
+
 export interface DecisionLedger {
   decision_run_id: string;
   template_id: string;
@@ -150,6 +168,7 @@ export interface DecisionLedger {
   top_k_action_ids: string[];
   checks_executed: number;
   checks_skipped: number;
+  cost_summary?: RunCostSummary | null;
   audit_records: ActionAuditRecord[];
 }
 

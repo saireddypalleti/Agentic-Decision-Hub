@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 from typing import Any, Awaitable, Callable
 
 from google import genai
@@ -13,6 +14,7 @@ from app.schemas import (
     SubAgentBatchLLMResponse,
     SubAgentLLMResponse,
 )
+from app.services.cost_tracker import RunCostTracker
 
 VACUOUS_MARKERS = {"", "none", "n/a", "na"}
 
@@ -34,6 +36,11 @@ def get_action_rules(action: Action) -> dict[str, str]:
 
 def get_rule_for_gate(action: Action, gate_id: str) -> str:
     return get_action_rules(action).get(gate_id, "") or ""
+
+
+def should_use_thinking_budget_zero(model_name: str) -> bool:
+    """Apply ThinkingConfig(thinking_budget=0) ONLY when the model starts with gemini-2.5."""
+    return model_name.strip().lower().startswith("gemini-2.5")
 
 
 def get_genai_client() -> genai.Client:
@@ -74,6 +81,24 @@ SubAgentCaller = Callable[
 ]
 
 
+_NUMERIC_OR_PHRASE_RE = re.compile(
+    r"\b\d+(?:\.\d+)?%?\s+or\s+(?:more|less|fewer|below|above|greater|higher|lower)\b",
+    flags=re.IGNORECASE,
+)
+_NEGATIVE_SUPPRESSION_RE = re.compile(
+    r"\b(?:suppress|do\s+not\s+offer|do\s+not\s+show|exclude|block)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_positive_disjunctive_or_rule(rule_text: str) -> bool:
+    """Return True only for positive disjunctive OR rules (not suppression or '3 or more')."""
+    if _NEGATIVE_SUPPRESSION_RE.search(rule_text):
+        return False
+    cleaned = _NUMERIC_OR_PHRASE_RE.sub("", rule_text).lower()
+    return " or " in cleaned
+
+
 def _apply_fail_closed_guard(
     gate: PolicyGate,
     rule_text: str,
@@ -83,7 +108,8 @@ def _apply_fail_closed_guard(
     if final_status == "PASS" and any(
         c.result == "UNKNOWN" for c in llm_result.atomic_clauses
     ):
-        if " or " not in rule_text.lower():
+        has_true_clause = any(c.result == "TRUE" for c in llm_result.atomic_clauses)
+        if not (_is_positive_disjunctive_or_rule(rule_text) and has_true_clause):
             final_status = "MISSING_DATA"
 
     return GateVerdict(
@@ -102,6 +128,7 @@ async def _call_gemini_subagent(
     rule_text: str,
     hydrated_customer: dict[str, Any],
     domain_glossary: str = "",
+    cost_tracker: RunCostTracker | None = None,
 ) -> SubAgentLLMResponse:
     client = get_genai_client()
     glossary_section = (
@@ -126,19 +153,37 @@ async def _call_gemini_subagent(
         "response_mime_type": "application/json",
         "response_schema": SubAgentLLMResponse,
     }
-    if "2.5" in settings.SUBAGENT_MODEL:
+    if should_use_thinking_budget_zero(settings.SUBAGENT_MODEL):
         config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
 
-    response = await client.aio.models.generate_content(
-        model=settings.SUBAGENT_MODEL,
-        contents=user_prompt,
-        config=types.GenerateContentConfig(**config_kwargs),
-    )
-
-    if response.parsed is not None and isinstance(response.parsed, SubAgentLLMResponse):
-        return response.parsed
-
-    return SubAgentLLMResponse.model_validate_json(response.text or "{}")
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = await client.aio.models.generate_content(
+                model=settings.SUBAGENT_MODEL,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+            if cost_tracker is not None:
+                cost_tracker.record_usage(
+                    f"Gate: {gate.label}", settings.SUBAGENT_MODEL, response.usage_metadata
+                )
+            if response.parsed is not None and isinstance(
+                response.parsed, SubAgentLLMResponse
+            ):
+                return response.parsed
+            return SubAgentLLMResponse.model_validate_json(response.text or "{}")
+        except Exception as exc:
+            last_exc = exc
+            err_str = str(exc)
+            if any(
+                k in err_str for k in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
+            ):
+                await asyncio.sleep(2.5 * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _call_gemini_gate_batch(
@@ -146,6 +191,7 @@ async def _call_gemini_gate_batch(
     actions: list[Action],
     hydrated_customer: dict[str, Any],
     domain_glossary: str = "",
+    cost_tracker: RunCostTracker | None = None,
 ) -> dict[str, SubAgentLLMResponse]:
     """Evaluate all non-vacuous candidate actions for a single gate in one structured LLM call."""
     client = get_genai_client()
@@ -180,7 +226,7 @@ async def _call_gemini_gate_batch(
         "response_mime_type": "application/json",
         "response_schema": SubAgentBatchLLMResponse,
     }
-    if "2.5" in settings.SUBAGENT_MODEL:
+    if should_use_thinking_budget_zero(settings.SUBAGENT_MODEL):
         config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
 
     last_exc: Exception | None = None
@@ -191,6 +237,10 @@ async def _call_gemini_gate_batch(
                 contents=user_prompt,
                 config=types.GenerateContentConfig(**config_kwargs),
             )
+            if cost_tracker is not None:
+                cost_tracker.record_usage(
+                    f"Gate: {gate.label}", settings.SUBAGENT_MODEL, response.usage_metadata
+                )
             if response.parsed is not None and isinstance(
                 response.parsed, SubAgentBatchLLMResponse
             ):
@@ -226,6 +276,7 @@ async def evaluate_action_gate(
     hydrated_customer: dict[str, Any],
     domain_glossary: str = "",
     llm_caller: SubAgentCaller | None = None,
+    cost_tracker: RunCostTracker | None = None,
 ) -> GateVerdict:
     """Evaluate a single (action, gate) pair with vacuous-pass shortcut and fail-closed logic."""
     rule_text = get_rule_for_gate(action, gate.gate_id)
@@ -244,7 +295,12 @@ async def evaluate_action_gate(
         llm_result = await llm_caller(gate, action, rule_text, hydrated_customer)
     else:
         llm_result = await _call_gemini_subagent(
-            gate, action, rule_text, hydrated_customer, domain_glossary=domain_glossary
+            gate,
+            action,
+            rule_text,
+            hydrated_customer,
+            domain_glossary=domain_glossary,
+            cost_tracker=cost_tracker,
         )
 
     return _apply_fail_closed_guard(gate=gate, rule_text=rule_text, llm_result=llm_result)
@@ -256,6 +312,7 @@ async def evaluate_gate_batch(
     hydrated_customer: dict[str, Any],
     domain_glossary: str = "",
     llm_caller: SubAgentCaller | None = None,
+    cost_tracker: RunCostTracker | None = None,
 ) -> dict[str, GateVerdict]:
     """Evaluate a single policy gate across all requested candidate actions."""
     if not actions:
@@ -299,6 +356,7 @@ async def evaluate_gate_batch(
             actions=non_vacuous,
             hydrated_customer=hydrated_customer,
             domain_glossary=domain_glossary,
+            cost_tracker=cost_tracker,
         )
         for action in non_vacuous:
             rule_text = get_rule_for_gate(action, gate.gate_id)
@@ -309,6 +367,7 @@ async def evaluate_gate_batch(
                     action=action,
                     hydrated_customer=hydrated_customer,
                     domain_glossary=domain_glossary,
+                    cost_tracker=cost_tracker,
                 )
             else:
                 results[action.action_id] = _apply_fail_closed_guard(

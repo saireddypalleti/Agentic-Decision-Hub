@@ -113,6 +113,24 @@ class ActionAuditRecord(BaseModel):
     arbitration: Optional[ArbitrationBreakdown] = None
 
 
+class StageCostItem(BaseModel):
+    stage: str
+    model: str
+    llm_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+
+class RunCostSummary(BaseModel):
+    llm_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    breakdown: list[StageCostItem] = Field(default_factory=list)
+
+
 class DecisionLedger(BaseModel):
     decision_run_id: str
     template_id: str
@@ -130,6 +148,7 @@ class DecisionLedger(BaseModel):
     top_k_action_ids: list[str] = Field(default_factory=list)
     checks_executed: int
     checks_skipped: int
+    cost_summary: Optional[RunCostSummary] = None
     audit_records: list[ActionAuditRecord]
 
 
